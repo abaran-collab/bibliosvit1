@@ -1,255 +1,504 @@
-:root {
-  --bg: #F9F6F0;
-  --bg-alt: #EFE9DD;
-  --surface: #FFFFFF;
-  --primary: #1B3A2D;
-  --primary-2: #2A5442;
-  --gold: #C29D59;
-  --gold-2: #9E7C3B;
-  --text: #2C302E;
-  --muted: #5F6662;
-  --border: #E0D7C6;
-  --ok-bg: #E4F4EB;
-  --ok-fg: #185A39;
-  --no-bg: #FDECEB;
-  --no-fg: #9A2A2A;
-  --radius: 14px;
-  --shadow: 0 10px 28px rgba(27, 58, 45, 0.08);
-  --serif: "Cormorant Garamond", Georgia, serif;
-  --sans: "Inter", system-ui, sans-serif;
+const CONFIG = {
+  BOOKS_CSV_URL:
+    "https://docs.google.com/spreadsheets/d/e/2PACX-1vQnvm5oVmKkn2ooJyz1hzvTOoDapMhtFlnq0bAtrKI_RB2FBdmVvw2Q2W4DS4QbDabA6lHDdVJR7Inj/pub?gid=0&single=true&output=csv",
+  EVENTS_CSV_URL:
+    "https://docs.google.com/spreadsheets/d/e/2PACX-1vQnvm5oVmKkn2ooJyz1hzvTOoDapMhtFlnq0bAtrKI_RB2FBdmVvw2Q2W4DS4QbDabA6lHDdVJR7Inj/pub?gid=1968799427&single=true&output=csv",
+  BOOKING_FORM_URL:
+    "https://docs.google.com/forms/d/e/1FAIpQLSdKZEUU5qNMIqa55RWLOtfgvSGRCZiL139up4mO9o0FwVVhig/viewform?usp=publish-editor",
+  BOOKING_ENTRY_IDS: {
+    bookId: "",
+    bookTitle: "",
+    readerName: "",
+    ticketNumber: ""
+  },
+  BOOK_COLS: ["ID", "Назва", "Автор", "Жанр", "Рік", "Опис", "URL_обкладинки", "Статус", "Новинка"],
+  EVENT_COLS: ["ID", "Назва_події", "Дата", "Час", "Місце", "Опис", "URL_банера"],
+  TICKET_SEQ_KEY: "bibliosvit_ticket_seq_2026"
+};
+
+const state = {
+  books: [],
+  events: [],
+  viewMode: "grid",
+  selectedBook: null,
+  ticket: null
+};
+
+const clean = (v) => String(v ?? "").replace(/^\uFEFF|[\u200B-\u200D]/g, "").replace(/\s+/g, " ").trim();
+const norm = (v) => clean(v).toLocaleLowerCase("uk-UA");
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+
+function toast(msg) {
+  const wrap = document.getElementById("toastWrap");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 2800);
 }
 
-*, *::before, *::after { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body {
-  margin: 0;
-  font-family: var(--sans);
-  color: var(--text);
-  background: var(--bg);
-  line-height: 1.55;
+async function fetchCsvText(url) {
+  const bust = `${url}${url.includes("?") ? "&" : "?"}_t=${Date.now()}`;
+  const candidates = [
+    bust,
+    `https://corsproxy.io/?${encodeURIComponent(bust)}`,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(bust)}`
+  ];
+
+  let lastErr = null;
+  for (const target of candidates) {
+    try {
+      const res = await fetch(target, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      const text = new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "");
+      if (text.trim() && !text.trim().startsWith("<!DOCTYPE")) {
+        return text;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Не вдалося завантажити CSV.");
 }
-img { display: block; max-width: 100%; }
-a { color: inherit; text-decoration: none; }
-button, input, select { font: inherit; color: inherit; }
-code {
-  background: var(--bg-alt);
-  color: var(--primary);
-  padding: 0.12rem 0.4rem;
-  border-radius: 6px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+async function loadCsv(url, requiredCols, label) {
+  if (typeof Papa === "undefined") throw new Error("PapaParse не завантажився.");
+  const csvText = await fetchCsvText(url);
+
+  return new Promise((resolve, reject) => {
+    Papa.parse(csvText, {
+      header: true,
+      skipEmptyLines: "greedy",
+      transformHeader: clean,
+      transform: clean,
+      complete: (res) => {
+        const fields = (res.meta?.fields || []).map(clean);
+        const missing = requiredCols.filter((c) => !fields.includes(c));
+        if (missing.length) {
+          reject(new Error(`У «${label}» відсутні стовпці: ${missing.join(", ")}`));
+          return;
+        }
+        resolve((res.data || []).filter((r) => requiredCols.some((c) => clean(r[c]) !== "")));
+      },
+      error: (err) => reject(new Error(err.message))
+    });
+  });
 }
 
-.container { width: min(100% - 2rem, 1200px); margin-inline: auto; }
-
-/* Header */
-.site-header {
-  position: sticky; top: 0; z-index: 50;
-  background: rgba(249, 246, 240, 0.94);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--border);
+function coverHtml(book) {
+  const t = esc(book.title);
+  const a = esc(book.author);
+  const fallback = `<div class="cover-fallback"><strong>${t}</strong><small>${a}</small></div>`;
+  if (!book.cover) return fallback;
+  return `<img src="${esc(book.cover)}" alt="${t}" loading="lazy" onerror="this.outerHTML=${JSON.stringify(fallback)}" />`;
 }
-.header-inner { display: flex; align-items: center; justify-content: space-between; min-height: 72px; gap: 1rem; }
-.brand { display: flex; align-items: center; gap: 0.7rem; }
-.brand-mark {
-  width: 40px; height: 40px; border-radius: 10px;
-  background: var(--primary); color: var(--gold);
-  font-family: var(--serif); font-weight: 700; font-size: 1.25rem;
-  display: grid; place-items: center;
+
+function bookCardHtml(book) {
+  const booked = book.status === "Заброньована";
+  return `
+    <article class="book-card">
+      <div class="book-cover">
+        ${coverHtml(book)}
+        <div class="badges">
+          <span class="badge ${booked ? "badge-booked" : "badge-free"}">${esc(book.status)}</span>
+          ${book.isNew ? `<span class="badge badge-new">Новинка</span>` : ""}
+        </div>
+      </div>
+      <div class="book-body">
+        <div class="book-meta"><span>${esc(book.genre || "Жанр")}</span><span>${esc(book.year || "—")}</span></div>
+        <h3>${esc(book.title)}</h3>
+        <p class="book-author">${esc(book.author)}</p>
+        <p class="book-desc">${esc(book.desc || "Опис відсутній.")}</p>
+        <div class="book-actions">
+          <button type="button" class="btn btn-secondary" data-details="${esc(book.id)}">Детальніше</button>
+          <button type="button" class="btn btn-primary" data-book="${esc(book.id)}" ${booked ? "disabled" : ""}>${booked ? "Заброньована" : "Забронювати"}</button>
+        </div>
+      </div>
+    </article>
+  `;
 }
-.brand-text strong { display: block; font-family: var(--serif); font-size: 1.3rem; color: var(--primary); line-height: 1.05; }
-.brand-text small { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
 
-.main-nav { display: flex; align-items: center; gap: 1.3rem; }
-.main-nav a { font-size: 0.92rem; font-weight: 500; }
-.main-nav a:hover { color: var(--primary); }
-.main-nav .nav-cta { background: var(--primary); color: #fff; padding: 0.5rem 1rem; border-radius: 999px; }
-
-.nav-toggle { display: none; flex-direction: column; gap: 4px; width: 40px; height: 40px; padding: 9px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
-.nav-toggle span { height: 2px; background: var(--primary); border-radius: 2px; }
-
-/* Buttons */
-.btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem;
-  padding: 0.72rem 1.3rem; border-radius: 999px; border: 1.5px solid transparent;
-  font-weight: 600; font-size: 0.92rem; cursor: pointer; transition: 0.2s ease; white-space: nowrap;
+function updateStats() {
+  document.getElementById("statTotal").textContent = String(state.books.length);
+  document.getElementById("statFree").textContent = String(state.books.filter((b) => b.status === "Вільна").length);
+  document.getElementById("statNew").textContent = String(state.books.filter((b) => b.isNew).length);
+  document.getElementById("statEvents").textContent = String(state.events.length);
 }
-.btn:disabled { opacity: 0.55; cursor: not-allowed; }
-.btn-primary { background: var(--primary); color: #fff; }
-.btn-primary:hover:not(:disabled) { background: var(--primary-2); }
-.btn-gold { background: var(--gold); color: #fff; }
-.btn-gold:hover:not(:disabled) { background: var(--gold-2); }
-.btn-outline { border-color: var(--primary); color: var(--primary); }
-.btn-outline:hover { background: var(--primary); color: #fff; }
-.btn-secondary { background: var(--bg-alt); border-color: var(--border); color: var(--primary); }
-.btn-ghost { border-color: var(--border); color: var(--muted); background: #fff; }
-.btn-sm { padding: 0.48rem 0.9rem; font-size: 0.84rem; }
-.btn-xs { padding: 0.3rem 0.65rem; font-size: 0.78rem; }
-.btn-block { width: 100%; }
 
-/* Hero */
-.hero { padding: 3.5rem 0 2.5rem; }
-.hero-grid { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 2.5rem; align-items: center; }
-.eyebrow { font-size: 0.76rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; color: var(--gold-2); }
-.hero h1 { margin: 0.4rem 0 0.6rem; font-family: var(--serif); font-size: clamp(2.8rem, 6vw, 4.6rem); line-height: 0.98; color: var(--primary); }
-.subtitle { margin: 0 0 0.8rem; font-family: var(--serif); font-style: italic; font-size: 1.55rem; color: var(--gold-2); }
-.lead { margin: 0 0 1.6rem; color: var(--muted); max-width: 540px; }
-.actions { display: flex; flex-wrap: wrap; gap: 0.8rem; }
-
-.hero-media { position: relative; border-radius: 20px; overflow: hidden; box-shadow: var(--shadow); aspect-ratio: 4 / 3.8; background: var(--primary); }
-.hero-media img { width: 100%; height: 100%; object-fit: cover; }
-.hero-fallback::after { content: "БІБЛІОСВІТ"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--gold); font-family: var(--serif); font-size: 2.2rem; }
-.hero-note {
-  position: absolute; left: 1rem; right: 1rem; bottom: 1rem;
-  background: rgba(255, 255, 255, 0.95); border-radius: 12px; padding: 0.75rem 1rem;
-  display: flex; align-items: center; gap: 0.7rem;
+function renderNewArrivals() {
+  const el = document.getElementById("newArrivalsGrid");
+  const list = state.books.filter((b) => b.isNew);
+  el.innerHTML = list.length ? list.map(bookCardHtml).join("") : `<div class="state-box">Новинок («Так») немає.</div>`;
 }
-.hero-note strong { display: block; font-size: 0.88rem; color: var(--primary); }
-.hero-note small { font-size: 0.78rem; color: var(--muted); }
-.dot { width: 10px; height: 10px; border-radius: 50%; background: #2c9b63; flex-shrink: 0; }
 
-/* Stats */
-.stats { background: var(--primary); color: #fff; padding: 1.5rem 0; }
-.stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; text-align: center; }
-.stats strong { display: block; font-family: var(--serif); font-size: 2.3rem; color: var(--gold); line-height: 1.1; }
-.stats span { font-size: 0.84rem; opacity: 0.85; }
-
-/* Sections */
-.section { padding: 3.5rem 0; }
-.section-alt { background: var(--bg-alt); }
-.section-head { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.6rem; }
-.kicker { display: block; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: var(--gold-2); }
-.section-head h2 { margin: 0.2rem 0 0; font-family: var(--serif); font-size: clamp(2rem, 3.8vw, 2.7rem); color: var(--primary); line-height: 1.08; }
-.text-link { font-weight: 600; color: var(--primary); border-bottom: 1.5px solid var(--gold); }
-
-/* Controls */
-.controls {
-  display: grid; grid-template-columns: 1.6fr repeat(3, 1fr) auto; gap: 0.7rem;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.9rem;
+function fillGenres() {
+  const sel = document.getElementById("genreFilter");
+  const prev = sel.value;
+  const genres = [...new Set(state.books.map((b) => b.genre).filter(Boolean))].sort((a, b) => a.localeCompare(b, "uk"));
+  sel.innerHTML = `<option value="">Усі жанри</option>` + genres.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+  if (genres.includes(prev)) sel.value = prev;
 }
-.controls input, .controls select, .field input {
-  width: 100%; padding: 0.65rem 0.85rem; border: 1px solid var(--border); border-radius: 10px; background: var(--bg);
+
+function renderCatalog() {
+  const q = norm(document.getElementById("searchInput").value);
+  const genre = document.getElementById("genreFilter").value;
+  const status = document.getElementById("statusFilter").value;
+  const sort = document.getElementById("sortSelect").value;
+
+  let list = state.books.filter((b) => {
+    const matchQ = !q || norm(b.title).includes(q) || norm(b.author).includes(q) || norm(b.genre).includes(q);
+    return matchQ && (!genre || b.genre === genre) && (!status || b.status === status);
+  });
+
+  if (sort === "title-asc") list.sort((a, b) => a.title.localeCompare(b.title, "uk"));
+  if (sort === "title-desc") list.sort((a, b) => b.title.localeCompare(a.title, "uk"));
+  if (sort === "year-desc") list.sort((a, b) => b.yearNum - a.yearNum);
+  if (sort === "year-asc") list.sort((a, b) => a.yearNum - b.yearNum);
+
+  document.getElementById("catalogCount").textContent = `Знайдено: ${list.length} з ${state.books.length}`;
+  const grid = document.getElementById("catalogGrid");
+  const st = document.getElementById("catalogStatus");
+  grid.classList.toggle("list-mode", state.viewMode === "list");
+
+  if (!list.length) {
+    grid.innerHTML = "";
+    st.innerHTML = `<div class="state-box">За запитом нічого не знайдено.</div>`;
+    return;
+  }
+  st.innerHTML = "";
+  grid.innerHTML = list.map(bookCardHtml).join("");
 }
-.catalog-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin: 1rem 0 1.2rem; }
-.catalog-bar p { margin: 0; color: var(--muted); font-size: 0.92rem; }
-.view-switch { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 3px; }
-.view-btn { border: 0; background: transparent; padding: 0.35rem 0.8rem; border-radius: 999px; cursor: pointer; font-size: 0.84rem; font-weight: 600; }
-.view-btn.active { background: var(--primary); color: #fff; }
 
-/* Books */
-.books-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 1.25rem; }
-.books-grid.list-mode { grid-template-columns: 1fr; }
-.book-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; box-shadow: var(--shadow); }
-.book-cover { position: relative; aspect-ratio: 3 / 4; background: var(--primary); overflow: hidden; }
-.book-cover img { width: 100%; height: 100%; object-fit: cover; }
-.cover-fallback { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 1.2rem; text-align: center; color: #f7f2e6; }
-.cover-fallback strong { font-family: var(--serif); font-size: 1.25rem; }
-.cover-fallback small { margin-top: 0.35rem; opacity: 0.8; }
-.badges { position: absolute; top: 0.65rem; left: 0.65rem; right: 0.65rem; display: flex; justify-content: space-between; gap: 0.4rem; }
-.badge { padding: 0.24rem 0.62rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
-.badge-free { background: var(--ok-bg); color: var(--ok-fg); }
-.badge-booked { background: var(--no-bg); color: var(--no-fg); }
-.badge-new { background: var(--gold); color: #fff; }
-
-.book-body { padding: 1rem; display: flex; flex-direction: column; flex: 1; }
-.book-meta { display: flex; justify-content: space-between; font-size: 0.78rem; font-weight: 600; color: var(--gold-2); }
-.book-body h3 { margin: 0.3rem 0 0.2rem; font-family: var(--serif); font-size: 1.32rem; color: var(--primary); line-height: 1.15; }
-.book-author { margin: 0 0 0.55rem; font-size: 0.86rem; color: var(--muted); }
-.book-desc { margin: 0 0 0.9rem; font-size: 0.85rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; flex: 1; }
-.book-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
-.book-actions .btn { padding: 0.5rem 0.6rem; font-size: 0.82rem; }
-
-.books-grid.list-mode .book-card { flex-direction: row; }
-.books-grid.list-mode .book-cover { width: 130px; min-width: 130px; aspect-ratio: auto; }
-.books-grid.list-mode .book-actions { max-width: 280px; }
-
-/* Events */
-.events-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1.25rem; }
-.event-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; box-shadow: var(--shadow); }
-.event-banner { position: relative; aspect-ratio: 16 / 9; background: var(--primary); }
-.event-banner img { width: 100%; height: 100%; object-fit: cover; }
-.event-fallback { width: 100%; height: 100%; display: grid; place-items: center; color: var(--gold); font-family: var(--serif); font-size: 1.5rem; }
-.event-tag { position: absolute; top: 0.65rem; left: 0.65rem; background: var(--gold); color: #fff; padding: 0.25rem 0.65rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
-.event-body { padding: 1.1rem; }
-.event-body h3 { margin: 0 0 0.5rem; font-family: var(--serif); font-size: 1.38rem; color: var(--primary); }
-.event-meta { font-size: 0.84rem; color: var(--muted); display: flex; flex-direction: column; gap: 0.2rem; margin-bottom: 0.65rem; }
-.event-body p { margin: 0; font-size: 0.88rem; }
-
-/* Quote */
-.quote-band { background: var(--primary); color: #f8f4ec; padding: 3rem 0; text-align: center; }
-.quote-band blockquote { margin: 0 0 0.7rem; font-family: var(--serif); font-style: italic; font-size: clamp(1.4rem, 2.8vw, 2.1rem); }
-.quote-band cite { font-style: normal; color: var(--gold); letter-spacing: 0.08em; text-transform: uppercase; font-size: 0.85rem; }
-
-/* Reader & Ticket */
-.reader-grid { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 1.4rem; align-items: start; }
-.card-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.5rem; box-shadow: var(--shadow); }
-.card-panel h3 { margin: 0 0 0.9rem; font-family: var(--serif); font-size: 1.6rem; color: var(--primary); }
-.steps { padding-left: 1.2rem; margin: 0 0 1rem; display: flex; flex-direction: column; gap: 0.55rem; }
-.warn-box { background: var(--bg); border-left: 3px solid var(--gold); padding: 0.8rem 0.95rem; font-size: 0.85rem; color: var(--muted); margin: 0 0 1.2rem; }
-
-.ticket-form { display: flex; flex-direction: column; gap: 0.85rem; margin-bottom: 1.2rem; }
-.field { display: flex; flex-direction: column; gap: 0.3rem; margin-bottom: 0.7rem; }
-.field label { font-size: 0.82rem; font-weight: 600; color: var(--primary); }
-.field-row { display: grid; grid-template-columns: 0.7fr 1.3fr; gap: 0.75rem; }
-.inline-input { display: flex; gap: 0.4rem; }
-
-.ticket-card {
-  display: grid; grid-template-columns: 1fr auto; gap: 1rem; align-items: center;
-  padding: 1.25rem; border-radius: var(--radius);
-  background: linear-gradient(135deg, var(--primary), #26503e);
-  color: #f9f6f0; border: 2px solid var(--gold);
+function parseDate(s) {
+  const t = clean(s);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return new Date(`${t}T23:59:59`);
+  const m = t.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if (m) return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), 23, 59, 59);
+  const d = new Date(t);
+  return Number.isNaN(d.getTime()) ? null : d;
 }
-.ticket-top { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.85rem; }
-.ticket-badge { width: 36px; height: 36px; border-radius: 9px; background: var(--gold); color: var(--primary); font-family: var(--serif); font-weight: 700; display: grid; place-items: center; }
-.ticket-top small { display: block; color: var(--gold); font-size: 0.72rem; text-transform: uppercase; }
-.ticket-row { display: flex; flex-direction: column; margin-bottom: 0.45rem; }
-.ticket-row small, .ticket-meta small { font-size: 0.68rem; text-transform: uppercase; opacity: 0.72; }
-.ticket-meta { display: flex; gap: 1.5rem; margin-bottom: 0.45rem; }
-.ticket-row code { background: transparent; color: var(--gold); padding: 0; font-size: 1.08rem; font-weight: 700; }
-.ticket-qr { text-align: center; }
-#ticketQrBox { width: 112px; height: 112px; background: #fff; border-radius: 10px; padding: 6px; display: grid; place-items: center; }
-.ticket-qr small { display: block; margin-top: 0.35rem; font-size: 0.68rem; opacity: 0.8; }
-.ticket-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.9rem; }
 
-/* About & Footer */
-.about-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.25rem; }
-.site-footer { background: var(--primary); color: rgba(255,255,255,0.85); padding: 1.3rem 0; }
-.footer-inner { display: flex; justify-content: space-between; align-items: center; }
-.scroll-top { position: fixed; right: 1rem; bottom: 1rem; width: 42px; height: 42px; border-radius: 50%; border: 0; background: var(--primary); color: var(--gold); font-size: 1.2rem; cursor: pointer; display: none; }
-.scroll-top.show { display: grid; place-items: center; }
-
-/* States & Modals */
-.state-box { grid-column: 1 / -1; background: var(--surface); border: 1px dashed var(--border); border-radius: var(--radius); padding: 1.8rem; text-align: center; color: var(--muted); }
-.state-box.err { border-color: #e2b0b0; color: var(--no-fg); background: #fff8f8; }
-.spinner { width: 30px; height: 30px; border: 3px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin 0.8s linear infinite; margin: 0 auto 0.7rem; }
-@keyframes spin { to { transform: rotate(360deg); } }
-
-.modal { position: fixed; inset: 0; z-index: 100; background: rgba(15, 28, 22, 0.65); display: flex; align-items: center; justify-content: center; padding: 1rem; }
-.modal[hidden] { display: none; }
-.modal-box { position: relative; width: min(100%, 500px); max-height: 90vh; overflow-y: auto; background: var(--surface); border-radius: 18px; padding: 1.6rem; }
-.modal-lg { width: min(100%, 740px); }
-.modal-close { position: absolute; top: 0.8rem; right: 0.8rem; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: var(--bg); cursor: pointer; font-size: 1.3rem; }
-.modal-grid { display: grid; grid-template-columns: 220px 1fr; gap: 1.3rem; }
-.modal-grid img { width: 100%; border-radius: 12px; aspect-ratio: 3 / 4; object-fit: cover; }
-.copy-row { display: flex; gap: 0.5rem; margin-bottom: 0.8rem; }
-.modal-hint { font-size: 0.85rem; color: var(--muted); }
-.delay-note { display: block; margin-top: 0.6rem; color: var(--muted); font-size: 0.78rem; }
-
-.toast-wrap { position: fixed; left: 50%; bottom: 1.2rem; transform: translateX(-50%); z-index: 200; display: flex; flex-direction: column; gap: 0.4rem; }
-.toast { background: var(--primary); color: #fff; padding: 0.6rem 1.1rem; border-radius: 999px; font-size: 0.85rem; border: 1px solid var(--gold); }
-
-@media (max-width: 960px) {
-  .hero-grid, .reader-grid, .about-grid, .controls { grid-template-columns: 1fr; }
+function renderEvents() {
+  const grid = document.getElementById("eventsGrid");
+  if (!state.events.length) {
+    grid.innerHTML = `<div class="state-box">Подій немає.</div>`;
+    return;
+  }
+  const now = new Date();
+  grid.innerHTML = state.events.map((ev) => {
+    const d = parseDate(ev.date);
+    const upcoming = d && d >= now;
+    const fb = `<div class="event-fallback">БібліоСвіт</div>`;
+    const banner = ev.banner ? `<img src="${esc(ev.banner)}" alt="${esc(ev.title)}" loading="lazy" onerror="this.outerHTML=${JSON.stringify(fb)}" />` : fb;
+    return `
+      <article class="event-card">
+        <div class="event-banner">${banner}${upcoming ? `<span class="event-tag">Найближча подія</span>` : ""}</div>
+        <div class="event-body">
+          <h3>${esc(ev.title)}</h3>
+          <div class="event-meta">
+            <span>Дата: ${esc(ev.date || "—")}</span>
+            <span>Час: ${esc(ev.time || "—")}</span>
+            <span>Місце: ${esc(ev.place || "—")}</span>
+          </div>
+          <p>${esc(ev.desc || "")}</p>
+        </div>
+      </article>
+    `;
+  }).join("");
 }
-@media (max-width: 720px) {
-  .nav-toggle { display: flex; }
-  .main-nav { display: none; position: absolute; top: 100%; left: 0; right: 0; flex-direction: column; background: var(--surface); padding: 1rem; border-bottom: 1px solid var(--border); }
-  .main-nav.open { display: flex; }
-  .stats-grid, .field-row, .modal-grid { grid-template-columns: 1fr; }
-  .ticket-card { grid-template-columns: 1fr; text-align: center; }
-  .ticket-top, .ticket-meta { justify-content: center; }
+
+async function loadBooks() {
+  const st = document.getElementById("catalogStatus");
+  const grid = document.getElementById("catalogGrid");
+  const syncText = document.getElementById("syncStatusText");
+  st.innerHTML = `<div class="state-box"><div class="spinner"></div>Завантаження книг…</div>`;
+  grid.innerHTML = "";
+
+  try {
+    const rows = await loadCsv(CONFIG.BOOKS_CSV_URL, CONFIG.BOOK_COLS, "Books");
+    state.books = rows.map((r) => ({
+      id: r["ID"],
+      title: r["Назва"],
+      author: r["Автор"],
+      genre: r["Жанр"],
+      year: r["Рік"],
+      yearNum: parseInt(r["Рік"], 10) || 0,
+      desc: r["Опис"],
+      cover: r["URL_обкладинки"],
+      status: norm(r["Статус"]) === "заброньована" ? "Заброньована" : "Вільна",
+      isNew: norm(r["Новинка"]) === "так"
+    }));
+    st.innerHTML = "";
+    fillGenres();
+    renderNewArrivals();
+    renderCatalog();
+    updateStats();
+    syncText.textContent = `Синхронізовано (${state.books.length} книг)`;
+  } catch (err) {
+    state.books = [];
+    updateStats();
+    syncText.textContent = "Помилка синхронізації CSV";
+    document.getElementById("catalogCount").textContent = "Каталог недоступний";
+    document.getElementById("newArrivalsGrid").innerHTML = `<div class="state-box err">Не вдалося завантажити новинки.</div>`;
+    st.innerHTML = `
+      <div class="state-box err">
+        <strong>Помилка завантаження Books CSV</strong>
+        <p>${esc(err.message)}</p>
+        <button type="button" class="btn btn-primary btn-sm" id="retryBooks">Повторити</button>
+      </div>
+    `;
+    document.getElementById("retryBooks")?.addEventListener("click", loadBooks);
+  }
 }
-@media print {
-  body * { visibility: hidden; }
-  #libraryTicket, #libraryTicket * { visibility: visible; }
-  #libraryTicket { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 540px; }
+
+async function loadEvents() {
+  const st = document.getElementById("eventsStatus");
+  const grid = document.getElementById("eventsGrid");
+  st.innerHTML = `<div class="state-box"><div class="spinner"></div>Завантаження подій…</div>`;
+  grid.innerHTML = "";
+
+  try {
+    const rows = await loadCsv(CONFIG.EVENTS_CSV_URL, CONFIG.EVENT_COLS, "Events");
+    state.events = rows.map((r) => ({
+      id: r["ID"],
+      title: r["Назва_події"],
+      date: r["Дата"],
+      time: r["Час"],
+      place: r["Місце"],
+      desc: r["Опис"],
+      banner: r["URL_банера"]
+    }));
+    st.innerHTML = "";
+    renderEvents();
+    updateStats();
+  } catch (err) {
+    state.events = [];
+    updateStats();
+    st.innerHTML = `
+      <div class="state-box err">
+        <strong>Помилка завантаження Events CSV</strong>
+        <p>${esc(err.message)}</p>
+        <button type="button" class="btn btn-primary btn-sm" id="retryEvents">Повторити</button>
+      </div>
+    `;
+    document.getElementById("retryEvents")?.addEventListener("click", loadEvents);
+  }
 }
+
+function openModal(id) {
+  document.getElementById(id).hidden = false;
+  document.body.style.overflow = "hidden";
+}
+function closeModal(id) {
+  document.getElementById(id).hidden = true;
+  if (!document.querySelector(".modal:not([hidden])")) document.body.style.overflow = "";
+}
+
+function openDetails(id) {
+  const b = state.books.find((x) => x.id === id);
+  if (!b) return;
+  const booked = b.status === "Заброньована";
+  document.getElementById("bookModalContent").innerHTML = `
+    <div class="modal-grid">
+      <div>${coverHtml(b)}</div>
+      <div>
+        <span class="badge ${booked ? "badge-booked" : "badge-free"}">${esc(b.status)}</span>
+        <h3>${esc(b.title)}</h3>
+        <p class="book-author">${esc(b.author)} · ${esc(b.genre)} · ${esc(b.year)} · <code>${esc(b.id)}</code></p>
+        <p>${esc(b.desc || "Опис відсутній.")}</p>
+        <button type="button" class="btn btn-primary" id="modalBookBtn" ${booked ? "disabled" : ""}>${booked ? "Заброньована" : "Забронювати"}</button>
+      </div>
+    </div>
+  `;
+  openModal("bookModal");
+  document.getElementById("modalBookBtn")?.addEventListener("click", () => {
+    closeModal("bookModal");
+    openBooking(b.id);
+  });
+}
+
+function syncBookingLink() {
+  const b = state.selectedBook;
+  if (!b) return;
+  const ids = CONFIG.BOOKING_ENTRY_IDS;
+  const hasIds = ids.bookId || ids.bookTitle || ids.readerName || ids.ticketNumber;
+  const link = document.getElementById("bookingFormLink");
+  if (!hasIds) {
+    link.href = CONFIG.BOOKING_FORM_URL;
+    return;
+  }
+  const u = new URL(CONFIG.BOOKING_FORM_URL);
+  u.searchParams.set("usp", "pp_url");
+  if (ids.bookId) u.searchParams.set(ids.bookId, b.id);
+  if (ids.bookTitle) u.searchParams.set(ids.bookTitle, b.title);
+  const name = clean(document.getElementById("bookingName").value);
+  const tnum = clean(document.getElementById("bookingTicket").value);
+  if (ids.readerName && name) u.searchParams.set(ids.readerName, name);
+  if (ids.ticketNumber && tnum) u.searchParams.set(ids.ticketNumber, tnum);
+  link.href = u.toString();
+}
+
+function openBooking(id) {
+  const b = state.books.find((x) => x.id === id);
+  if (!b || b.status === "Заброньована") return;
+  state.selectedBook = b;
+  document.getElementById("bookingTitle").textContent = b.title;
+  document.getElementById("bookingId").textContent = b.id;
+  if (state.ticket) {
+    if (!document.getElementById("bookingName").value) document.getElementById("bookingName").value = state.ticket.name;
+    if (!document.getElementById("bookingTicket").value) document.getElementById("bookingTicket").value = state.ticket.number;
+  }
+  const ids = CONFIG.BOOKING_ENTRY_IDS;
+  document.getElementById("bookingHint").textContent =
+    (ids.bookId || ids.bookTitle || ids.readerName || ids.ticketNumber)
+      ? "Дані буде підставлено у Google Форму автоматично."
+      : "Entry ID не задано: відкрийте Google Форму та заповніть ID_книги, Назва_книги, ПІБ_читача, Номер_квитка.";
+  syncBookingLink();
+  openModal("bookingModal");
+}
+
+function nextTicketNumber() {
+  const n = (parseInt(localStorage.getItem(CONFIG.TICKET_SEQ_KEY) || "0", 10) || 0) + 1;
+  localStorage.setItem(CONFIG.TICKET_SEQ_KEY, String(n));
+  return `LIB-2026-${String(n).padStart(3, "0")}`;
+}
+
+function todayUa() {
+  return new Date().toLocaleDateString("uk-UA");
+}
+
+function updateTicket(name, cls, number, date) {
+  state.ticket = { name, cls, number, date };
+  document.getElementById("ticketPreviewName").textContent = name || "Не вказано";
+  document.getElementById("ticketPreviewClass").textContent = cls || "—";
+  document.getElementById("ticketPreviewDate").textContent = date;
+  document.getElementById("ticketPreviewNumber").textContent = number;
+  const qrBox = document.getElementById("ticketQrBox");
+  qrBox.innerHTML = "";
+  if (typeof QRCode !== "undefined") {
+    new QRCode(qrBox, { text: number, width: 100, height: 100, colorDark: "#1B3A2D", colorLight: "#FFFFFF" });
+  }
+}
+
+function downloadTicketPng() {
+  const t = state.ticket;
+  if (!t) return;
+  const c = document.createElement("canvas");
+  c.width = 920; c.height = 480;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#1B3A2D"; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = "#C29D59"; ctx.lineWidth = 8; ctx.strokeRect(18, 18, c.width - 36, c.height - 36);
+  ctx.fillStyle = "#F9F6F0"; ctx.font = "bold 44px Georgia, serif"; ctx.fillText("БібліоСвіт", 56, 65);
+  ctx.fillStyle = "#C29D59"; ctx.font = "600 18px Inter, sans-serif"; ctx.fillText("ЕЛЕКТРОННИЙ ЧИТАЦЬКИЙ КВИТОК", 56, 118);
+  ctx.fillStyle = "#FFFFFF"; ctx.font = "bold 30px Inter, sans-serif"; ctx.fillText(t.name || "—", 56, 215);
+  ctx.font = "24px Inter, sans-serif"; ctx.fillText(`Клас: ${t.cls || "—"}   |   Дата: ${t.date}`, 56, 275);
+  ctx.fillStyle = "#C29D59"; ctx.font = "bold 34px monospace"; ctx.fillText(t.number, 56, 365);
+
+  const qrCanvas = document.querySelector("#ticketQrBox canvas");
+  const qrImg = document.querySelector("#ticketQrBox img");
+  ctx.fillStyle = "#FFFFFF"; ctx.fillRect(640, 120, 220, 220);
+  if (qrCanvas) ctx.drawImage(qrCanvas, 655, 135, 190, 190);
+  else if (qrImg && qrImg.complete) ctx.drawImage(qrImg, 655, 135, 190, 190);
+
+  const a = document.createElement("a");
+  a.download = `bibliosvit-${t.number}.png`;
+  a.href = c.toDataURL("image/png");
+  a.click();
+  toast("PNG завантажено");
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("yearNow").textContent = String(new Date().getFullYear());
+
+  const navToggle = document.getElementById("navToggle");
+  const mainNav = document.getElementById("mainNav");
+  navToggle.addEventListener("click", () => {
+    const open = mainNav.classList.toggle("open");
+    navToggle.setAttribute("aria-expanded", String(open));
+  });
+  mainNav.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => mainNav.classList.remove("open")));
+
+  const scrollBtn = document.getElementById("scrollTopBtn");
+  window.addEventListener("scroll", () => scrollBtn.classList.toggle("show", window.scrollY > 400));
+  scrollBtn.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+
+  document.addEventListener("click", (e) => {
+    const d = e.target.closest("[data-details]")?.dataset.details;
+    const b = e.target.closest("[data-book]")?.dataset.book;
+    const close = e.target.closest("[data-close]")?.dataset.close;
+    if (d) openDetails(d);
+    if (b) openBooking(b);
+    if (close) closeModal(close);
+    if (e.target.classList.contains("modal")) closeModal(e.target.id);
+  });
+
+  ["searchInput", "genreFilter", "statusFilter", "sortSelect"].forEach((id) => {
+    document.getElementById(id).addEventListener(id === "searchInput" ? "input" : "change", renderCatalog);
+  });
+
+  document.getElementById("resetFiltersBtn").addEventListener("click", () => {
+    document.getElementById("searchInput").value = "";
+    document.getElementById("genreFilter").value = "";
+    document.getElementById("statusFilter").value = "";
+    document.getElementById("sortSelect").value = "default";
+    renderCatalog();
+  });
+
+  document.getElementById("viewGridBtn").addEventListener("click", () => {
+    state.viewMode = "grid";
+    document.getElementById("viewGridBtn").classList.add("active");
+    document.getElementById("viewListBtn").classList.remove("active");
+    renderCatalog();
+  });
+  document.getElementById("viewListBtn").addEventListener("click", () => {
+    state.viewMode = "list";
+    document.getElementById("viewListBtn").classList.add("active");
+    document.getElementById("viewGridBtn").classList.remove("active");
+    renderCatalog();
+  });
+
+  document.getElementById("refreshCatalogBtn").addEventListener("click", loadBooks);
+  document.getElementById("refreshEventsBtn").addEventListener("click", loadEvents);
+
+  document.getElementById("bookingName").addEventListener("input", syncBookingLink);
+  document.getElementById("bookingTicket").addEventListener("input", syncBookingLink);
+  document.getElementById("copyBookIdBtn").addEventListener("click", () => {
+    if (state.selectedBook) navigator.clipboard?.writeText(state.selectedBook.id);
+    toast("ID скопійовано");
+  });
+  document.getElementById("copyBookTitleBtn").addEventListener("click", () => {
+    if (state.selectedBook) navigator.clipboard?.writeText(state.selectedBook.title);
+    toast("Назву скопійовано");
+  });
+
+  const numInput = document.getElementById("ticketNumber");
+  const firstNum = nextTicketNumber();
+  numInput.value = firstNum;
+  updateTicket("", "", firstNum, todayUa());
+
+  document.getElementById("regenTicketBtn").addEventListener("click", () => {
+    const n = nextTicketNumber();
+    numInput.value = n;
+    updateTicket(document.getElementById("readerName").value.trim(), document.getElementById("readerClass").value.trim(), n, todayUa());
+  });
+
+  document.getElementById("ticketForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = document.getElementById("readerName").value.trim();
+    const cls = document.getElementById("readerClass").value.trim();
+    if (!name || !cls) return toast("Введіть ПІБ та клас");
+    updateTicket(name, cls, numInput.value, todayUa());
+    toast("Квиток сформовано");
+  });
+
+  document.getElementById("downloadPngBtn").addEventListener("click", downloadTicketPng);
+  document.getElementById("printTicketBtn").addEventListener("click", () => window.print());
+  document.getElementById("copyTicketBtn").addEventListener("click", () => {
+    navigator.clipboard?.writeText(numInput.value);
+    toast("Номер скопійовано");
+  });
+
+  loadBooks();
+  loadEvents();
+});
